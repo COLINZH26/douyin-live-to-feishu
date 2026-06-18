@@ -1,0 +1,285 @@
+syntax = "proto3";
+
+package douyin;
+
+// 抖音直播弹幕 Protobuf 协议定义
+// 参考 dycast (https://github.com/skmcj/dycast) 与 DouyinLiveWebFetcher 逆向整理
+// 注意：字段编号与抖音服务端协议对应，请勿随意修改
+
+// ============ 传输层 ============
+
+// WebSocket 推送帧，每条 ws 二进制消息的最外层结构
+message PushFrame {
+  uint64 logId = 1;
+  uint64 protoId = 2;
+  bytes  payload = 3;        // 经 gzip 压缩的 Response 二进制
+  uint32 payloadType = 4;    // msg / hb / ack / close
+  map<string, string> headers = 5; // compress_type / im-cursor / im-internal_ext 等
+}
+
+// 解压 payload 后得到的响应体
+message Response {
+  repeated Message messagesList = 1;  // 消息列表
+  string  cursor = 2;                 // 游标，用于 ack 和续拉
+  uint64  fetchInterval = 3;
+  uint64  now = 4;
+  string  internalExt = 5;
+  uint32  fetchType = 6;
+  map<string, string> params = 7;
+  uint64  needAck = 8;
+  string  pushServer = 9;
+  string  liveCursor = 10;
+  bool    historyNoMore = 11;
+}
+
+// 单条消息封装
+message Message {
+  string  method = 1;   // 消息类型标识，如 WebcastChatMessage
+  bytes   payload = 2;  // 具体消息体二进制
+  int64   msgId = 3;
+  int64   room_id = 4;
+  int64   createtime = 5;
+  bool    is_from_system = 6;
+}
+
+// ============ 通用结构 ============
+
+// 用户信息
+message User {
+  uint64 id = 1;
+  uint64 short_id = 2;
+  string nickname = 3;
+  uint32 gender = 4;          // 0 未知 / 1 男 / 2 女
+  string signature = 5;
+  uint32 level = 6;
+  uint64 birthday = 7;
+  string telephone = 8;
+  Image avatar_thumb = 9;
+  Image avatar_medium = 10;
+  Image avatar_large = 11;
+  bool   verified = 12;
+  uint32 experience = 13;
+  string city = 14;
+  int32  status = 15;
+  uint64 modify_time = 16;
+  uint32 secret = 17;
+  string share_qrcode_uri = 18;
+  Image share_qrcode = 19;
+  repeated IncomeCaliber income_caliber = 20;
+  uint32 trade_info_index = 21;
+  string sec_uid = 22;
+}
+
+message Image {
+  repeated string url_list = 1;
+  string uri = 2;
+  int64  height = 3;
+  int64  width = 4;
+  string avg_color = 5;
+  ImageContent image_content = 6;
+}
+
+message ImageContent {
+  string name = 1;
+  string font_color = 2;
+  uint64 background_color = 3;
+  int32  origin_image_url_index = 4;
+}
+
+message IncomeCaliber {
+  string income_caliber = 1;
+  uint64 detail_id = 2;
+  string detail_name = 3;
+  uint64 owner_item_id = 4;
+  string owner_item_name = 5;
+}
+
+// 礼物信息
+message GiftStruct {
+  string  describe = 1;
+  bool    notify = 2;
+  uint64  icon_url_index = 3;
+  repeated Image icon = 4;
+  string  name = 9;
+  uint32  type = 10;
+  uint32  diamond_count = 11;
+  bool    is_broadcast_gift = 12;
+  uint64  expire_sec = 13;
+  string  id = 14;
+  Image  for_linkmic = 16;
+}
+
+// 文本/富文本
+message Text {
+  string key = 1;
+  repeated TextPiece pieces = 2;
+  string default_pattern = 3;
+}
+
+message TextPiece {
+  uint32 type = 1;           // 1 文本 / 11 @用户 / 15 合成表情
+  string format_ref_key = 2;
+  string string_value = 3;   // 普通文本内容
+  TextPieceUser user_value = 4;
+  TextPieceImage image_value = 5;
+}
+
+message TextPieceUser {
+  User user = 1;
+  uint64 with_user_id = 2;
+}
+
+message TextPieceImage {
+  Image image = 1;
+}
+
+// 公共字段
+message Common {
+  string method = 1;
+  uint64 msg_id = 2;
+  uint64 room_id = 3;
+  uint64 create_time = 4;
+  uint32 monitor = 5;
+  bool   is_show_msg = 6;
+  string describe = 7;
+  uint64 fold_type = 8;
+  uint64 anchor_fold_type = 9;
+  uint32 priority_score = 10;
+  string log_id = 11;
+  string msg_filter = 12;
+}
+
+// ============ 业务消息体 ============
+
+// 聊天弹幕 WebcastChatMessage
+message ChatMessage {
+  Common  common = 1;
+  User    user = 2;
+  string  content = 3;
+  bool    visible_to_sender = 4;
+  Image   background_image = 5;
+  string  full_screen_text_color = 6;
+  Image   background_image_v2 = 7;
+  Text    rtfContentV2 = 8;   // 富文本（含合成表情）
+  PublicAreaCommon public_area_common = 9;
+  repeated Image emoji_img_list = 10;
+  string  sentence_id = 11;
+  bool    is_filter_msg = 12;
+}
+
+message PublicAreaCommon {
+  string user_label = 1;
+  uint64 user_consume_in_room = 2;
+  uint64 user_send_gift_cnt_in_room = 3;
+}
+
+// 礼物消息 WebcastGiftMessage
+message GiftMessage {
+  Common  common = 1;
+  uint64  giftId = 2;
+  uint64  fan_ticket_count = 3;
+  uint32  group_count = 4;
+  uint32  repeat_count = 5;
+  uint32  combo_count = 6;
+  User    user = 7;
+  User    to_user = 8;
+  uint32  repeat_end = 9;
+  string  text = 10;
+  uint64  group_id = 11;
+  uint64  income_taskgifts = 12;
+  uint64  room_fan_ticket_count = 13;
+  GiftStruct gift = 14;
+  string  log_id = 15;
+  uint64  send_type = 16;
+}
+
+// 点赞消息 WebcastLikeMessage
+message LikeMessage {
+  Common  common = 1;
+  uint64  count = 2;
+  uint64  total = 3;
+  User    user = 4;
+  string  icon = 5;
+  double  score = 6;
+}
+
+// 进入直播间 WebcastMemberMessage
+message MemberMessage {
+  Common  common = 1;
+  User    user = 2;
+  uint32  member_count = 3;
+  uint32  operator = 4;
+  bool    set_to_admin = 5;
+  bool    is_set_to_admin = 6;
+}
+
+// 关注 WebcastSocialMessage
+message SocialMessage {
+  Common  common = 1;
+  User    user = 2;
+  uint32  share_type = 3;
+  uint32  action = 4;
+  string  share_target = 5;
+  uint64  follow_count = 6;
+}
+
+// 房间在线观众序列 WebcastRoomUserSeqMessage
+message RoomUserSeqMessage {
+  Common  common = 1;
+  repeated Contributor ranks = 2;
+  uint64 total = 3;
+  string pop_str = 4;
+  Contributor seats = 5;
+  uint64 total_user = 6;
+  string  last_total_user = 7;
+  uint64  total_user_seps = 8;
+}
+
+message Contributor {
+  uint64 score = 1;
+  User   user = 2;
+  uint64 rank = 3;
+  string scoreStr = 4;
+  Image  avatar_thumb = 5;
+  string nickname = 6;
+  uint64 contribution_type = 7;
+}
+
+// 直播间控制 WebcastControlMessage
+message ControlMessage {
+  Common common = 1;
+  string action = 2;   // "stream_pause" / "stream_end" / "stream_resume"
+}
+
+// 房间统计 WebcastRoomStatsMessage
+message RoomStatsMessage {
+  Common  common = 1;
+  string  display_short = 2;
+  string  display_middle = 3;
+  string  display_long = 4;
+  uint32  display_middle_value = 5;
+  uint32  display_long_value = 6;
+}
+
+// 房间送礼榜 WebcastRoomRankMessage
+message RoomRankMessage {
+  Common  common = 1;
+  repeated RoomRank ranks = 2;
+  uint64 total = 3;
+  string pop_str = 4;
+  RoomRank seats = 5;
+}
+
+message RoomRank {
+  User   user = 1;
+  string scoreStr = 2;
+  uint64 rank = 3;
+}
+
+// 表情弹幕 WebcastEmojiChatMessage
+message EmojiChatMessage {
+  Common  common = 1;
+  User    user = 2;
+  Text    emojiContent = 3;
+  string  default_content = 4;
+}

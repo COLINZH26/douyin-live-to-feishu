@@ -1,0 +1,41 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+venv/
+env/
+ENV/
+.eggs/
+*.egg-info/
+dist/
+build/
+
+# Protobuf 编译产物
+proto/*_pb2.py
+
+# 本地配置（含密钥，切勿提交）
+config.yaml
+config.json
+.env
+
+# 运行产物
+logs/
+*.log
+danmaku_*.jsonl
+danmaku_*.csv
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# 系统
+.DS_Store
+Thumbs.db
+
+# 临时文件
+*.tmp
+*.bak

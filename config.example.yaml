@@ -1,0 +1,34 @@
+# ===== 抖音直播间配置 =====
+# 直播间房间号（抖音直播间 URL 中的数字，如 https://live.douyin.com/123456789 中的 123456789）
+room_id: "123456789"
+
+# 采集时长（秒），0 表示持续采集直到直播结束
+duration: 0
+
+# 弹幕类型过滤，留空表示采集全部类型
+# 可选：chat / gift / like / member / social / room_user_seq / control / room_stats / emoji_chat
+msg_types:
+  - chat
+  - gift
+  - like
+  - member
+  - social
+
+# ===== 飞书多维表格配置 =====
+# 飞书应用 App ID（在飞书开放平台创建应用获取）
+feishu_app_id: "cli_xxxxxxxxxxxx"
+
+# 飞书应用 App Secret
+feishu_app_secret: "xxxxxxxxxxxxxxxxxxxxxxxx"
+
+# 多维表格 App Token（多维表格 URL 中的部分，如 https://xxx.feishu.cn/base/BASExxx 中的 BASExxx）
+feishu_app_token: "BASExxxxxxxxxxxx"
+
+# 多维表格数据表 ID（打开多维表格，查看 URL 中的 table=tblXXX）
+feishu_table_id: "tblxxxxxxxx"
+
+# 批量写入间隔（秒），攒够一批或超时后写入飞书
+batch_interval: 5
+
+# 每批最大记录数（飞书单次最多 1000 条）
+batch_size: 100
