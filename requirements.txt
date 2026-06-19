@@ -1,5 +1,8 @@
+# CDP 采集方案依赖（核心）
 requests>=2.31.0
 websocket-client>=1.7.0
-protobuf>=4.25.0
-grpcio-tools>=1.60.0
 PyYAML>=6.0
+
+# 旧 WebSocket 方案依赖（可选，protobuf 解析备用）
+# protobuf>=4.25.0
+# grpcio-tools>=1.60.0

@@ -43,6 +43,11 @@ PROTO_DIR = os.path.join(PROJECT_DIR, "proto")
 SIGN_RUNNER = os.path.join(SCRIPT_DIR, "sign_runner.js")
 
 # ---------- 协议常量 ----------
+# dycast 使用 wss://live.douyin.com/socket/webcast/im/push/v2/（浏览器环境）
+# 但 Python websocket-client 直连时 /socket/ 路由返回 404
+# 直连 webcast100-ws-web-lq.douyin.com 返回 auth failed (417)
+# 两者的区别：浏览器内同源请求会自动携带 cookie + signature 验证
+# 这里保留直连地址，依赖 cookie + 浏览器获取的真实 signature
 WSS_HOST = "wss://webcast100-ws-web-lq.douyin.com/webcast/im/push/v2/"
 SDK_VERSION = "1.0.15"
 VERSION_CODE = "180800"
@@ -117,17 +122,21 @@ def fetch_live_info(room_num: str) -> dict[str, Any]:
     """
     请求抖音直播页面，解析出真实的 roomId、user_unique_id、直播状态等。
 
-    :param room_num: 直播间房间号（URL 中的数字）
+    抖音直播页将数据放在 self.__pace_f 推送的 RSC 数据流中（转义 JSON）。
+    本函数从这些数据块中提取 roomId / status / nickname / sec_uid。
+
+    :param room_num: 直播间房间号（URL 中的数字 web_rid）
     :return: dict，含 room_id / unique_id / status / nickname / title 等
+    :raises RuntimeError: 房间号无效 或 主播未开播（拿不到 roomId）
     """
     url = f"https://live.douyin.com/{room_num}"
     headers = {
         "User-Agent": USER_AGENT,
         "Referer": "https://live.douyin.com/",
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "zh-CN,zh;q=0.9",
     }
     session = requests.Session()
-    # 第一次请求获取 cookie（如 __ac_nonce、ttwid）
     resp = session.get(url, headers=headers, timeout=15)
     html = resp.text
 
@@ -137,11 +146,24 @@ def fetch_live_info(room_num: str) -> dict[str, Any]:
         logger.info("首次解析失败，带 cookie 重试...")
         resp = session.get(url, headers=headers, timeout=15)
         info = _parse_live_html(resp.text)
+
     if not info:
         raise RuntimeError(
-            f"无法解析直播间信息，请确认房间号 {room_num} 是否正确且主播正在直播"
+            f"无法解析直播间 {room_num}，请确认房间号是否正确"
         )
     info["room_num"] = room_num
+    # 保存 cookie 供 WebSocket 握手使用（ttwid 等是必需的）
+    info["cookies"] = dict(session.cookies)
+
+    # 主播未开播时 roomId 仍为空 → 给出明确提示
+    if not info.get("room_id"):
+        nickname = info.get("nickname", "")
+        nick_part = f"（主播：{nickname}）" if nickname else ""
+        raise RuntimeError(
+            f"直播间 {room_num}{nick_part} 当前未开播，无法采集弹幕。"
+            f"请在主播直播时再试。"
+        )
+
     logger.info(
         "直播间信息: roomId=%s, uniqueId=%s, 昵称=%s, 状态=%s",
         info.get("room_id"), info.get("unique_id"),
@@ -152,52 +174,137 @@ def fetch_live_info(room_num: str) -> dict[str, Any]:
 
 def _parse_live_html(html: str) -> dict[str, Any] | None:
     """
-    从直播页 HTML 中解析直播间信息。
-    抖音将数据放在 <script id="RENDER_DATA" type="application/json"> 或内联 JSON 中。
+    从抖音直播页 HTML 中解析直播间信息。
+
+    解析策略（按优先级）：
+      1. 提取 self.__pace_f.push([1, "..."]) 数据块，拼成完整文本后正则提取
+      2. 兜底：直接在整个 HTML 中正则提取
+
+    关键字段在 RSC 数据流中以转义 JSON 形式出现：
+      \"roomId\":\"7319...\"  \"status\":2  \"nickname\":\"xxx\"  \"sec_uid\":\"MS4w...\"
+      \"user_unique_id\":\"7...\"（这是访问者 ID，非主播）
+
+    主播未开播时 roomId 为 $undefined，本函数仍会返回 nickname/status，但 room_id 为空。
     """
-    # 方式1: 解析 RENDER_DATA
-    match = re.search(
-        r'<script[^>]*id="RENDER_DATA"[^>]*>(.*?)</script>',
-        html,
-        re.DOTALL,
-    )
-    text = ""
-    if match:
-        raw = match.group(1).strip()
-        # RENDER_DATA 内容是 URL 编码的 JSON
+    # 拼接所有 __pace_f 数据块
+    pace_chunks: list[str] = []
+    for m in re.finditer(r'self\.__pace_f\.push\(\[1,\s*("(?:[^"\\]|\\.)*")\]\)', html):
+        raw = m.group(1)
         try:
-            text = urllib.parse.unquote(raw)
-        except Exception:
-            text = raw
-    else:
-        # 方式2: 直接在 HTML 中搜索 JSON 片段
-        text = html
+            # pace_f 块是 JSON 字符串字面量，json.loads 后转义还原为单层引号
+            chunk = json.loads(raw)
+            pace_chunks.append(chunk)
+        except (json.JSONDecodeError, ValueError):
+            pass
+    pace_text = "\n".join(pace_chunks)
 
-    # 用正则提取关键字段（兼容多种页面结构）
-    room_id = _extract_json_value(text, "roomId") or _extract_json_value(text, "room_id")
-    unique_id = _extract_json_value(text, "user_unique_id") or _extract_json_value(
-        text, "uniqueId"
-    )
-    nickname = _extract_json_value(text, "nickname") or _extract_json_value(text, "name")
-    title = _extract_json_value(text, "title") or _extract_json_value(text, "roomName")
-    status_str = _extract_json_value(text, "status") or _extract_json_value(
-        text, "live_status"
-    )
+    # 提取 roomId：只匹配纯数字值（排除 $undefined）
+    # pace_text 是单层引号: "roomId":"7319..."
+    # html 原文是双层转义: \"roomId\":\"7319...\"
+    room_id = ""
+    for text_src in (pace_text, html):
+        for pattern in [
+            r'"roomId":\s*"(\d{15,20})"',
+            r'\\"roomId\\":\s*\\"(\d{15,20})\\"',
+            r'\\\\"roomId\\\\":\s*\\\\"(\d{15,20})\\\\"',
+        ]:
+            m = re.search(pattern, text_src)
+            if m:
+                room_id = m.group(1)
+                break
+        if room_id:
+            break
 
-    if not room_id or not unique_id:
+    # 提取 nickname：排除值为 $undefined 的情况
+    nickname = ""
+    for text_src in (pace_text, html):
+        for pattern in [
+            r'"nickname":\s*"((?:[^"$\\]|\\.)+?)"',
+            r'\\"nickname\\":\s*\\"((?:[^"$\\]|\\.)+?)\\"',
+            r'\\\\"nickname\\\\":\s*\\\\"((?:[^"$\\]|\\.)+?)\\\\"',
+        ]:
+            for m in re.finditer(pattern, text_src):
+                val = m.group(1)
+                if val and not val.startswith("$"):
+                    nickname = val
+                    break
+            if nickname:
+                break
+        if nickname:
+            break
+
+    # 提取 sec_uid（主播标识）
+    sec_uid = ""
+    for text_src in (pace_text, html):
+        for pattern in [
+            r'"sec_uid":\s*"(MS4w[^"\\]+)"',
+            r'\\"sec_uid\\":\s*\\"(MS4w[^"\\]+)\\"',
+        ]:
+            m = re.search(pattern, text_src)
+            if m:
+                sec_uid = m.group(1)
+                break
+        if sec_uid:
+            break
+
+    # 提取 status（直播状态：2=直播中，4=已结束）
+    status = 0
+    for text_src in (pace_text, html):
+        for pattern in [
+            r'"status":\s*(\d+)',
+            r'\\"status\\":\s*(\d+)',
+        ]:
+            m = re.search(pattern, text_src)
+            if m:
+                status = int(m.group(1))
+                break
+        if status:
+            break
+
+    # 提取 title
+    title = ""
+    for text_src in (pace_text, html):
+        for pattern in [
+            r'"title":\s*"((?:[^"$\\]|\\.)+?)"',
+            r'\\"title\\":\s*\\"((?:[^"$\\]|\\.)+?)\\"',
+        ]:
+            for m in re.finditer(pattern, text_src):
+                val = m.group(1)
+                if val and not val.startswith("$"):
+                    title = val
+                    break
+            if title:
+                break
+        if title:
+            break
+
+    # 提取 user_unique_id（访问者 ID，作为 wss 连接参数）
+    unique_id = ""
+    for text_src in (pace_text, html):
+        for pattern in [
+            r'"user_unique_id":\s*"(\d{15,20})"',
+            r'\\"user_unique_id\\":\s*\\"(\d{15,20})\\"',
+        ]:
+            m = re.search(pattern, text_src)
+            if m:
+                unique_id = m.group(1)
+                break
+        if unique_id:
+            break
+    if not unique_id:
+        unique_id = gen_user_unique_id()
+
+    # 至少要拿到 nickname 或 room_id 才算解析成功（证明房间号有效）
+    if not nickname and not room_id:
         return None
 
-    try:
-        status = int(status_str) if status_str else 0
-    except (ValueError, TypeError):
-        status = 0
-
     return {
-        "room_id": str(room_id),
-        "unique_id": str(unique_id),
-        "nickname": str(nickname or ""),
-        "title": str(title or ""),
+        "room_id": room_id,
+        "unique_id": unique_id,
+        "nickname": nickname,
+        "title": title,
         "status": status,
+        "sec_uid": sec_uid,
     }
 
 
@@ -221,6 +328,9 @@ def compute_signature(room_id: str, unique_id: str) -> str:
     """
     调用 Node.js 执行 sign_runner.js 计算 X-Bogus 签名。
     失败时返回空字符串（部分情况下不带签名也可能连接成功）。
+
+    注意：纯 Node.js 的签名算法是参考实现，可能随抖音更新失效。
+    完整流程应使用 fetch_live_info_via_browser() 获取浏览器真实签名。
     """
     node_bin = os.environ.get("NODE_BIN", "node")
     try:
@@ -264,9 +374,255 @@ def gen_user_unique_id() -> str:
     return "7" + "".join(str(random.randint(0, 9)) for _ in range(18))
 
 
+# ============ 浏览器 CDP 签名获取（方案A）============
+
+# Edge 浏览器路径
+EDGE_PATH = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
+
+
+def fetch_live_info_via_browser(room_num: str) -> dict[str, Any]:
+    """
+    通过 Edge 浏览器 CDP 获取直播间信息和真实 X-Bogus 签名。
+
+    流程：
+      1. 启动 Edge（非 headless，窗口移到屏幕外），打开抖音直播页
+      2. 等待 window.byted_acrawler 注入
+      3. 通过 fetch 调用 enter API 获取 roomId / nickname / status
+      4. 调用 window.byted_acrawler.frontierSign 计算真实签名
+      5. 获取 cookies（含 ttwid 等必需 cookie）
+      6. 关闭浏览器，返回完整连接信息
+
+    这是唯一可靠获取真实签名的方式，因为 frontierSign 是抖音注入的混淆函数，
+    纯 Node.js 环境无法复现。
+
+    :param room_num: 直播间房间号（web_rid）
+    :return: dict，含 room_id / unique_id / signature / cookies / nickname / status
+    :raises RuntimeError: 浏览器启动失败 或 获取签名失败
+    """
+    import random as _random
+
+    port = 9200 + _random.randint(0, 999)
+    user_data = os.path.join(
+        os.environ.get("TEMP", "/tmp"), "edge_douyin_profile"
+    )
+    url = f"https://live.douyin.com/{room_num}"
+
+    # 1. 启动 Edge
+    cmd = [
+        EDGE_PATH,
+        f"--remote-debugging-port={port}",
+        f"--user-data-dir={user_data}",
+        "--remote-allow-origins=*",
+        "--disable-blink-features=AutomationControlled",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-extensions",
+        "--window-size=1920,1080",
+        "--window-position=-32000,-32000",
+        url,
+    ]
+    logger.info("启动 Edge 浏览器获取签名 (port=%d) ...", port)
+    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    try:
+        # 2. 等待页面加载
+        time.sleep(8)
+
+        # 获取 CDP WebSocket URL
+        ws_url = ""
+        for i in range(30):
+            try:
+                resp = requests.get(f"http://127.0.0.1:{port}/json", timeout=2)
+                pages = resp.json()
+                for page in pages:
+                    if "douyin" in page.get("url", "") or page.get("type") == "page":
+                        ws_url = page["webSocketDebuggerUrl"]
+                        break
+                if ws_url:
+                    break
+            except Exception:
+                time.sleep(0.5)
+        if not ws_url:
+            raise RuntimeError("无法获取 CDP WebSocket URL")
+
+        # 3. 等待 byted_acrawler 注入
+        for i in range(30):
+            try:
+                result = _cdp_evaluate(ws_url,
+                    "typeof window.byted_acrawler !== 'undefined' && "
+                    "typeof window.byted_acrawler.frontierSign === 'function'",
+                    timeout=5)
+                if result == "true":
+                    logger.info("byted_acrawler 已就绪")
+                    break
+            except Exception:
+                pass
+            time.sleep(1)
+        else:
+            logger.warning("byted_acrawler 未检测到，签名可能失败")
+
+        # 4. 通过 enter API 获取 roomId 等
+        live_info_json = _cdp_evaluate(ws_url, f"""(async () => {{
+            try {{
+                const resp = await fetch('https://live.douyin.com/webcast/room/web/enter/?aid=6383&app_name=douyin_web&device_platform=web&enter_from=web_live&web_rid=' + {json.dumps(room_num)}, {{
+                    credentials: 'include'
+                }});
+                const data = await resp.json();
+                const enter = data.data || {{}};
+                const user = enter.user || {{}};
+                function findRoom(obj, depth) {{
+                    if (!obj || depth > 6) return null;
+                    if (typeof obj !== 'object') return null;
+                    if (obj.id_str && (obj.status !== undefined || obj.title !== undefined)) return obj;
+                    if (Array.isArray(obj)) {{
+                        for (const v of obj) {{ const r = findRoom(v, depth+1); if (r) return r; }}
+                    }} else {{
+                        for (const k in obj) {{ const r = findRoom(obj[k], depth+1); if (r) return r; }}
+                    }}
+                    return null;
+                }}
+                const room = findRoom(enter, 0) || {{}};
+                let uniqueId = '';
+                const pageText = document.documentElement.innerHTML;
+                const uum = pageText.match(/"user_unique_id":"(\\d{{15,20}})"/);
+                if (uum) uniqueId = uum[1];
+                if (!uniqueId) {{
+                    uniqueId = '7' + Array(18).fill(0).map(() => Math.floor(Math.random()*10)).join('');
+                }}
+                return JSON.stringify({{
+                    roomId: room.id_str || String(room.id || ''),
+                    uniqueId: uniqueId,
+                    nickname: user.nickname || '',
+                    status: room.status || 0,
+                    title: room.title || ''
+                }});
+            }} catch(e) {{
+                return JSON.stringify({{ error: e.message }});
+            }}
+        }})()""", timeout=15)
+        live_info = json.loads(live_info_json)
+
+        if live_info.get("error"):
+            raise RuntimeError(f"enter API 失败: {live_info['error']}")
+        if not live_info.get("roomId"):
+            nickname = live_info.get("nickname", "")
+            raise RuntimeError(
+                f"直播间 {room_num}（{nickname}）未开播，无法获取 roomId"
+            )
+
+        room_id = live_info["roomId"]
+        unique_id = live_info["uniqueId"]
+        nickname = live_info["nickname"]
+        status = live_info["status"]
+        logger.info(
+            "浏览器获取直播间信息: roomId=%s, 昵称=%s, 状态=%s",
+            room_id, nickname, status,
+        )
+
+        # 5. 调用 frontierSign 计算签名
+        # dycast 流程：先对 stubStr 做 MD5 得到 X-MS-STUB，再传给 frontierSign
+        import hashlib
+        stub_str = (
+            f"live_id=1,aid=6383,version_code=180800,webcast_sdk_version=1.0.15,"
+            f"room_id={room_id},sub_room_id=,sub_channel_id=,did_rule=3,"
+            f"user_unique_id={unique_id},device_platform=web,device_type=,ac=,identity=audience"
+        )
+        stub_md5 = hashlib.md5(stub_str.encode("utf-8")).hexdigest()
+        logger.info("X-MS-STUB (MD5): %s", stub_md5)
+
+        signature = _cdp_evaluate(ws_url, f"""(() => {{
+            try {{
+                const res = window.byted_acrawler.frontierSign({{
+                    'X-MS-STUB': {json.dumps(stub_md5)}
+                }});
+                return res['X-Bogus'] || '';
+            }} catch(e) {{
+                return 'ERROR:' + e.message;
+            }}
+        }})()""", timeout=10)
+
+        if signature.startswith("ERROR"):
+            raise RuntimeError(f"frontierSign 失败: {signature}")
+        logger.info("浏览器签名获取成功: %s...", signature[:16])
+
+        # 6. 获取 cookies（用 CDP Network.getCookies 获取包括 HttpOnly 的全部 cookie）
+        cookies_raw = _cdp_call(ws_url, "Network.getCookies",
+                                {"urls": ["https://live.douyin.com", "https://webcast.douyin.com"]},
+                                timeout=5)
+        cookies = {}
+        for c in cookies_raw.get("cookies", []):
+            cookies[c["name"]] = c["value"]
+        logger.info("获取到 %d 个 cookies (含 HttpOnly)", len(cookies))
+
+        return {
+            "room_id": room_id,
+            "unique_id": unique_id,
+            "nickname": nickname,
+            "title": live_info.get("title", ""),
+            "status": status,
+            "signature": signature,
+            "cookies": cookies,
+            "room_num": room_num,
+        }
+    finally:
+        logger.info("关闭 Edge 浏览器")
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            proc.kill()
+
+
+def _cdp_evaluate(ws_url: str, expression: str, timeout: float = 15.0) -> str:
+    """通过 CDP WebSocket 执行 JS 表达式并返回结果"""
+    ws = websocket.create_connection(ws_url, timeout=timeout, origin="http://127.0.0.1")
+    msg_id = 1
+    ws.send(json.dumps({
+        "id": msg_id,
+        "method": "Runtime.evaluate",
+        "params": {"expression": expression, "returnByValue": True, "awaitPromise": True},
+    }))
+    while True:
+        raw = ws.recv()
+        data = json.loads(raw)
+        if data.get("id") == msg_id:
+            ws.close()
+            if "error" in data:
+                raise RuntimeError(f"CDP error: {data['error']}")
+            result = data.get("result", {}).get("result", {})
+            if result.get("type") == "string":
+                return result.get("value", "")
+            return json.dumps(result.get("value"), ensure_ascii=False)
+
+
+def _cdp_call(ws_url: str, method: str, params: dict | None = None, timeout: float = 15.0) -> dict:
+    """通过 CDP WebSocket 调用任意方法，返回完整 result dict"""
+    ws = websocket.create_connection(ws_url, timeout=timeout, origin="http://127.0.0.1")
+    msg_id = 2
+    ws.send(json.dumps({
+        "id": msg_id,
+        "method": method,
+        "params": params or {},
+    }))
+    while True:
+        raw = ws.recv()
+        data = json.loads(raw)
+        if data.get("id") == msg_id:
+            ws.close()
+            if "error" in data:
+                raise RuntimeError(f"CDP error: {data['error']}")
+            return data.get("result", {})
+
+
 # ============ WebSocket 连接参数构造 ============
 
-def build_wss_url(room_id: str, unique_id: str, signature: str) -> str:
+def build_wss_url(
+    room_id: str,
+    unique_id: str,
+    signature: str,
+    cursor: str = "",
+    internal_ext: str = "",
+) -> str:
     """构造完整的 wss 连接 URL"""
     params = {
         "app_name": "douyin_web",
@@ -274,8 +630,8 @@ def build_wss_url(room_id: str, unique_id: str, signature: str) -> str:
         "webcast_sdk_version": SDK_VERSION,
         "room_id": room_id,
         "user_unique_id": unique_id,
-        "cursor": "",
-        "internal_ext": "",
+        "cursor": cursor,
+        "internal_ext": internal_ext,
         "compress": "gzip",
         "device_platform": "web",
         "did_rule": "3",
@@ -296,6 +652,89 @@ def build_wss_url(room_id: str, unique_id: str, signature: str) -> str:
     }
     query = urllib.parse.urlencode(params)
     return f"{WSS_HOST}?{query}"
+
+
+def fetch_im_info(
+    room_id: str,
+    unique_id: str,
+    cookies: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """
+    获取 wss 初次连接所需的 cursor 和 internal_ext。
+
+    优先请求 webcast/im/fetch/ 接口（返回 protobuf，含真实 cursor）；
+    请求失败时使用 dycast 的兜底构造逻辑（保证总有值可用）。
+
+    参考：https://github.com/skmcj/dycast/blob/main/src/core/request.ts 的 getImInfo
+    """
+    now_ms = int(time.time() * 1000)
+    # 兜底构造（dycast 的 fallback 逻辑）
+    fallback_cursor = f"r-7497180536918546638_d-1_u-1_fh-7497179772733760010_t-{now_ms}"
+    fallback_internal_ext = (
+        f"internal_src:dim|wss_push_room_id:{room_id}|wss_push_did:{unique_id}"
+        f"|first_req_ms:{now_ms}|fetch_time:{now_ms}|seq:1"
+        f"|wss_info:0-{now_ms}-0-0|wrds_v:7497180515443673855"
+    )
+
+    # 尝试请求 im/fetch 接口获取真实 cursor
+    try:
+        ms_token = _gen_random_mstoken(128)
+        params = {
+            "aid": "6383",
+            "app_name": "douyin_web",
+            "device_platform": "web",
+            "did_rule": "3",
+            "endpoint": "live_pc",
+            "identity": "audience",
+            "live_id": "1",
+            "need_persist_msg_count": "15",
+            "support_wrds": "1",
+            "resp_content_type": "protobuf",
+            "cursor": "",
+            "internal_ext": "",
+            "room_id": room_id,
+            "user_unique_id": unique_id,
+            "msToken": ms_token,
+        }
+        headers = {
+            "User-Agent": USER_AGENT,
+            "Referer": f"https://live.douyin.com/",
+        }
+        if cookies:
+            headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in cookies.items())
+        resp = requests.get(
+            "https://live.douyin.com/webcast/im/fetch/",
+            params=params,
+            headers=headers,
+            timeout=10,
+        )
+        if resp.status_code == 200 and resp.content:
+            # 尝试解析 protobuf Response
+            try:
+                pb2 = _load_pb2()
+                r = pb2.Response()
+                r.ParseFromString(resp.content)
+                if r.cursor:
+                    logger.info("im/fetch 成功获取真实 cursor")
+                    return {
+                        "cursor": r.cursor,
+                        "internal_ext": r.internalExt or fallback_internal_ext,
+                    }
+            except Exception as e:
+                logger.debug("im/fetch protobuf 解析失败: %s", e)
+    except Exception as e:
+        logger.debug("im/fetch 请求失败，使用兜底 cursor: %s", e)
+
+    logger.info("使用兜底 cursor/internal_ext")
+    return {"cursor": fallback_cursor, "internal_ext": fallback_internal_ext}
+
+
+def _gen_random_mstoken(length: int = 128) -> str:
+    """生成随机 msToken"""
+    import random
+    import string
+    chars = string.ascii_letters + string.digits + "-_="
+    return "".join(random.choice(chars) for _ in range(length))
 
 
 # ============ 消息解析 ============
@@ -450,23 +889,57 @@ class DouyinLiveFetcher:
     # ---------- 连接流程 ----------
 
     def start(self) -> None:
-        """启动采集（阻塞，直到连接关闭或调用 stop）"""
-        # 1. 获取直播间信息
-        self.live_info = fetch_live_info(self.room_num)
-        room_id = self.live_info["room_id"]
-        unique_id = self.live_info["unique_id"]
+        """启动采集（阻塞，直到连接关闭或调用 stop）
 
-        # 2. 计算签名
-        signature = compute_signature(room_id, unique_id)
+        优先使用浏览器 CDP 方式获取真实签名（方案A）；
+        如果 Edge 浏览器不可用，回退到 Node.js 签名（可能失效）。
+        """
+        # 1. 通过浏览器获取直播间信息 + 真实签名（方案A）
+        use_browser = os.path.exists(EDGE_PATH)
+        if use_browser:
+            try:
+                self.live_info = fetch_live_info_via_browser(self.room_num)
+                room_id = self.live_info["room_id"]
+                unique_id = self.live_info["unique_id"]
+                signature = self.live_info["signature"]
+                cookies = self.live_info.get("cookies", {})
+                logger.info("✅ 浏览器签名获取成功，使用方案A")
+            except Exception as e:
+                logger.warning("浏览器签名获取失败(%s)，回退到 Node.js 签名", e)
+                use_browser = False
+
+        if not use_browser:
+            # 回退方案：requests + Node.js 签名（可能因签名不真实而失败）
+            self.live_info = fetch_live_info(self.room_num)
+            room_id = self.live_info["room_id"]
+            unique_id = self.live_info["unique_id"]
+            signature = compute_signature(room_id, unique_id)
+            cookies = self.live_info.get("cookies", {})
+
+        # 2. 获取 wss 连接所需的 cursor 和 internal_ext
+        im_info = fetch_im_info(room_id, unique_id, cookies)
 
         # 3. 构造 wss 链接
-        wss_url = build_wss_url(room_id, unique_id, signature)
+        wss_url = build_wss_url(
+            room_id, unique_id, signature,
+            cursor=im_info["cursor"],
+            internal_ext=im_info["internal_ext"],
+        )
+
+        # 把 cookie 注入 WebSocket 握手 header
+        # ttwid 等是抖音 wss 服务端必需的，缺失会返回 handshake-status: 417
+        cookie_str = "; ".join(f"{k}={v}" for k, v in cookies.items())
+        ws_headers = {
+            "User-Agent": USER_AGENT,
+            "Origin": "https://live.douyin.com",
+            "Cookie": cookie_str,
+        }
         logger.info("正在连接抖音弹幕 WebSocket ...")
 
         # 4. 建立 WebSocket 连接
         self.ws = websocket.WebSocketApp(
             wss_url,
-            header={"User-Agent": USER_AGENT, "Origin": "https://live.douyin.com"},
+            header=ws_headers,
             on_open=self._on_open,
             on_message=self._on_ws_message,
             on_error=self._on_error,

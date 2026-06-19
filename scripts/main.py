@@ -35,7 +35,7 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
-from douyin_fetcher import DouyinLiveFetcher  # noqa: E402
+from cdp_collector import CdpDanmakuCollector  # noqa: E402
 from feishu_bitable import AsyncBatchWriter, FeishuBitable  # noqa: E402
 
 # ---------- 日志配置 ----------
@@ -169,11 +169,10 @@ def main() -> None:
         record = FeishuBitable.danmaku_to_record(msg)
         writer.add(record)
 
-    # 初始化采集器
-    fetcher = DouyinLiveFetcher(
+    # 初始化采集器（CDP 真实浏览器方案）
+    fetcher = CdpDanmakuCollector(
         room_num=room_id,
         on_message=on_message,
-        msg_types=msg_types if msg_types else None,
     )
 
     # 优雅退出

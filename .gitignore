@@ -39,3 +39,12 @@ Thumbs.db
 # 临时文件
 *.tmp
 *.bak
+
+# Edge 浏览器持久化 profile（含 cookie，切勿提交）
+.edge_profile/
+
+# WorkBuddy 内部数据（记忆/计划等，不提交）
+.workbuddy/
+
+# 调试脚本（临时验证用）
+scripts/_*.py

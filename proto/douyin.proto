@@ -13,7 +13,7 @@ message PushFrame {
   uint64 logId = 1;
   uint64 protoId = 2;
   bytes  payload = 3;        // 经 gzip 压缩的 Response 二进制
-  uint32 payloadType = 4;    // msg / hb / ack / close
+  string payloadType = 4;    // "msg" / "hb" / "ack" / "close"
   map<string, string> headers = 5; // compress_type / im-cursor / im-internal_ext 等
 }
 
